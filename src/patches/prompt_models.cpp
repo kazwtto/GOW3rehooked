@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "patches/prompt_models.h"
+#include "patches/mods_focus.h"
+#include "main/mod_events.h"
+#include "main/zar.h"
 #include "input/input_handler.h"
 #include "main/config.h"
 #include "main/host.h"
@@ -473,7 +476,7 @@ void LoadControllerImages(const std::filesystem::path& dir) {
     else Log("Controller Display: no controller PNGs in _rehooked_/textures, keeping the original image");
 }
 
-void UploadTexture(u32 width, u32 height, u32 mips, const std::vector<u64>& objects, const std::vector<u8>& pixels) {
+void UploadTexture(u32 width, u32 height, u32 mips, std::span<const u64> objects, std::span<const u8> pixels) {
     for (const u64 object : objects) {
         const auto* o = reinterpret_cast<const u8*>(object);
         if (Read<u16>(o + 0x1c) == width && Read<u16>(o + 0x1e) == height && Read<u16>(o + 0x22) == mips) {
@@ -574,13 +577,15 @@ std::filesystem::path FindWad(const std::filesystem::path& game, std::string_vie
         wad_path = game / PortDir::Root / "textures" / WadName;
         const auto ui_wad = game / relative_path;
         lang_wad_path = ui_wad.parent_path() / "R_LANG_EN.WAD";
-        std::error_code error;
-        const auto ui_size = std::filesystem::file_size(ui_wad, error);
-        if (!error && ui_size > 0 && ui_size < kUiWadLimit && !Load(wad_path, ui_size)) {
+        const auto ui_size = Zar::Size(ui_wad);
+        if (ui_size > 0 && ui_size < kUiWadLimit && !Load(wad_path, ui_size)) {
             const bool built = BuildWad(ui_wad, wad_path);
             if (!Load(wad_path, ui_size) && built) Log("Prompt models: could not load the generated R_UI.PROMPTS.WAD");
         }
         if (loaded) LoadControllerImages(wad_path.parent_path());
+        const auto path = wad_path.u8string();
+        for (const auto& mod : Mods::Events())
+            if (mod.ready) mod.ready(loaded ? reinterpret_cast<const char*>(path.c_str()) : nullptr);
         early = {};
     }
     return loaded ? wad_path : std::filesystem::path{};
@@ -590,7 +595,16 @@ std::filesystem::path FindWad(const std::filesystem::path& game, std::string_vie
 // before R_UI opens) is handed over at kCoinSize, renamed kCoinTexture like its material's reference. Returns the record
 // header and payload to create it from.
 std::pair<const u8*, const u8*> Substitute(std::string_view name, const u8* header, const u8* payload) {
+    const auto* original = header;
     const u32 size = Read<u32>(header + 4);
+    if (name == "ANM_uivideossubmenuag") {
+        const auto* animation = ModsFocus::Capture({payload, size});
+        if (animation == payload) Log("Mods: unknown list animation, retaining native zoom");
+        return {header, animation};
+    }
+    for (const auto& mod : Mods::Events())
+        if (mod.resource) mod.resource(name.data(), name.size(), &header, &payload);
+    if (header != original) return {header, payload};
     if (name == kCoinMaterial) {
         std::lock_guard guard(lock);
         if (wad_path.empty() && !coin_symbol.empty())  // R_PERM's, once its texture took kCoinTexture (it loads first)
@@ -677,6 +691,8 @@ std::pair<const u8*, const u8*> Substitute(std::string_view name, const u8* head
 void Created(std::string_view name, u64 resource) {
     if (!resource || name.size() < 5) return;
     std::scoped_lock guard(lock);
+    for (const auto& mod : Mods::Events())
+        if (mod.created) mod.created(name.data(), name.size(), resource);
     if (const auto inst = std::ranges::find(instruments, name, &Instrument::name); inst != instruments.end()) {
         if (inst->native.empty() || inst->objects.size() >= 4 || std::ranges::find(inst->objects, resource) != inst->objects.end())
             return;
@@ -751,6 +767,7 @@ void TextCreated(u8* object, u64 block) {
 void Destroyed(u64 resource) {
     if (!resource) return;
     std::scoped_lock guard(lock);
+    for (const auto& mod : Mods::Events()) if (mod.destroyed) mod.destroyed(resource);
     for (auto& t : textures) std::erase(t.objects, resource);
     for (auto& inst : instruments) {
         if (std::erase(inst.objects, resource) && inst.objects.empty()) {
@@ -769,8 +786,12 @@ void Update() {
     const auto [style, image] = ImGui::Core::EffectivePrompts();
     const int mode = style == PromptStyle::PC ? Keyboard : style == PromptStyle::PlayStation ? PlayStation : Xbox;
     const u32 capture = captures.load(std::memory_order_acquire), generation = mode == Keyboard ? Input::ConfigGeneration() : 0;
-    if (mode == shown && image == shown_image && capture == seen_captures && generation == seen_generation) return;
+    const auto mods = Mods::Events();
+    const bool refresh = mode != shown || image != shown_image || capture != seen_captures || generation != seen_generation;
+    if (!refresh && mods.empty()) return;
     std::scoped_lock guard(lock);
+    for (const auto& mod : mods) if (mod.refresh) mod.refresh();
+    if (!refresh) return;
     current_mode.store(mode, std::memory_order_release);
     if (loaded && start_token_ready) {
         const char token = mode == PlayStation ? 'S' : '!';
@@ -896,3 +917,13 @@ void AddPromptHooks(Detours& detours) {
     PromptModels::start_token_ready = std::memcmp(Guest<const char*>(0x350ff5), "StartButton", 12) == 0;
 }
 } // namespace Gow3::Hooks
+
+namespace Gow3::Mods {
+void WriteResource(std::uint8_t* at, const void* data, size_t size) {
+    PromptModels::Write(at, data, size);
+}
+void UploadResource(unsigned w, unsigned h, unsigned mips, std::uint64_t object,
+                    const std::uint8_t* data, size_t size) {
+    PromptModels::UploadTexture(w, h, mips, {&object, 1}, {data, size});
+}
+} // namespace Gow3::Mods

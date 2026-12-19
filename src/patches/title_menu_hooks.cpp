@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "main/mod_events.h"
 #include "patches/hooks_internal.h"
 #include "gpu/device.h"
 #include "gpu/vk_gpu.h"
 #include "input/controller.h"
 #include "main/host.h"
+#include "main/cleanup.h"
+#include "main/discord_rpc.h"
+#include "orbis/core/emulator_settings.h"
 #include "orbis/core/memory.h"
 #include "orbis/internals/audio/audioout.h"
 #include "orbis/internals/save_data/dialog/savedatadialog.h"
@@ -12,6 +16,7 @@
 #include "present/window.h"
 #include "ui/controls_ui.h"
 #include "ui/game_language.h"
+#include "ui/mods_ui.h"
 #include "ui/translation.h"
 #include "ui/trophies_ui.h"
 #include <SDL3/SDL.h>
@@ -34,7 +39,8 @@ namespace TitleMenu {
 constexpr u32 kQuitTarget = 0xffffff00, kBackTarget = 0xfffffe00, kPageNextTarget = 0xfffffd00, kOpenTabTarget = 0xfffffc00, kSettingTarget = 0xfffe0000,
               kMoveTarget = 0xfffd0000, kFirstItemTarget = 0xfffffb00, kBeforeNewGameTarget = 0xfffffa00, kContinueTarget = 0xfffff900,
               kRefreshContinueTarget = 0xfffff800, kVibrationTarget = 0xfffff700, kRestartClosedTarget = 0xfffff600,
-              kBackgroundMuteTarget = 0xfffff500, kOpenTrophiesTarget = 0xfffff400;
+              kBackgroundMuteTarget = 0xfffff500, kOpenTrophiesTarget = 0xfffff400, kOpenModsTarget = 0xfffff300,
+              kAfterTrophiesTarget = 0xfffff200;
 constexpr u32 kMainShellSize = 0xc1e0, kRows = 10, kRowSize = 192, kLabelSize = 96;
 constexpr u32 kResidentSize = 0x132fe, kBrightnessState = 0x193c;
 constexpr u32 kTurnOnState = 0xe4, kMainState = 0xf8, kNewGameState = 0x114, kLoadState = 0x148, kTreasuresState = 0x1c8;
@@ -42,18 +48,19 @@ constexpr u32 kTurnOnState = 0xe4, kMainState = 0xf8, kNewGameState = 0x114, kLo
 // 0x149 when the loaded game starts.
 constexpr u32 kLoadHandler = 0xe6b, kLoadClosedHandler = 0xe9a, kLoadClosedJump = 0xea8, kLoadClosedEnd = 0xece, kGameStartHandler = 0xecf;
 constexpr u32 kMainItemSize = 0x34, kRehookedState = kMainShellSize - 4,
-              kQuitState = kRehookedState + kMainItemSize, kContinueState = kQuitState + kMainItemSize,
+              kModsState = kRehookedState + kMainItemSize, kQuitState = kModsState + kMainItemSize,
+              kContinueState = kQuitState + kMainItemSize,
               kContinueLoadState = kContinueState + kMainItemSize,
               kSettingsState = kContinueLoadState + 0x40, kFirstRow = kSettingsState + 0x1c;
 // Quit Game asks with the pause's Yes/No dialog (FailSafeDisplay in the resident script) in a mode of its own; the title
 // waits in a child of Quit until the dialog's close broadcast.
-constexpr u32 kQuitConfirmState = kFirstRow + 0x44 * kRows + 8, kQuitConfirmSize = 0x38, kTitleQuitMode = 5;
+constexpr u32 kRowStateSize = 0x4c, kQuitConfirmState = kFirstRow + kRowStateSize * kRows, kQuitConfirmSize = 0x38, kTitleQuitMode = 5;
 // Leaving Rehooked with changes that restart the game asks first, with the same dialog in the same mode: its enter opens it.
 constexpr u32 kRestartConfirmState = kQuitConfirmState + kQuitConfirmSize, kRestartConfirmSize = 0x3c;
 constexpr u32 kTrophiesRow = kRestartConfirmState + kRestartConfirmSize;
-enum MainRow : u32 { ContinueRow, NewGameRow, LoadRow, OptionsRow, TreasuresRow, RehookedRow, QuitRow, kMainRows };
+enum MainRow : u32 { ContinueRow, NewGameRow, LoadRow, OptionsRow, TreasuresRow, RehookedRow, ModsRow, QuitRow, kMainRows };
 constexpr const char* kMainLabels[kMainRows] = {
-    "Continue", "[msg_A[8001]]", "[msg_A[8002]]", "[msg_A[8003]]", "[msg_A[8004]]", "Rehooked", "[msg_A[4012]]",
+    "Continue", "[msg_A[8001]]", "[msg_A[8002]]", "[msg_A[8003]]", "[msg_A[8004]]", "Rehooked", "Mods", "[msg_A[4012]]",
 };
 // Rehooked screens added as rows of the pause's Options list (after Display) and of its Controls list (after Flight Control).
 enum class ShortcutMenu { Options, Controls };
@@ -68,13 +75,15 @@ constexpr char kSelectClip[] = "menuItem0Select";
 constexpr u32 kMainGroup = 0x8b5d, kVideosGroup = 0x8bfc, kHelpSelect = 0x973c, kHelpText = 0x974a; // the button help line: Select / Select + Back
 // The game's rows are single strings with proportional text and scale as a whole on focus.
 constexpr float kSpacePixels = 11.6f, kColumnPixels = 450.f, kMaxValueWidth = 344.f;
-constexpr float kSliderFrameRate = 30.f; // Audio passes its 0–100 slider position to PlayClip in seconds.
+constexpr float kSliderFrameRate = 30.f; // Audio passes the slider position (0 to 100) to PlayClip in seconds.
 using InitFn = void(PS4_SYSV_ABI*)(u8*);
 using GotoFn = void(PS4_SYSV_ABI*)(u8*, u32);
 InitFn original_init;
 GotoFn original_goto;
 std::vector<u8> patched;
 std::vector<u8> patched_options;
+u32 videos_enable_at{}, page_enable_at{}, list_help_at{};
+constexpr char list_help[] = "[msg_B[4000]] [msg_D[4000]]";
 u32 main_labels_at{}, main_clips_at{}, main_initial_target{}, options_label_at{}, trophies_label_at{};
 u32 vibration_label_at{}, vibration_frame_at{}, vibration_refresh_state{};
 constexpr char kBackgroundMuteLabel[] = "Silence on Background";
@@ -91,7 +100,7 @@ UI::GameLanguage menu_language{};
 // Msaa and AntiAliasingOption hold the Rendering page's two upscaler rows: with an upscaler selected they show its
 // quality mode and its preset (DLSS) or version (FSR) instead (RowOption).
 enum Option : u32 { Aspect, Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, Hdr, PaperWhite, Msaa, Filtering, AntiAliasingOption, Scaler,
-                    MotionBlur, DepthOfField, Bloom, SkipIntro, SkipVideos, Cinematics4K, Mechanism, Recompilation, LazyAot, UpscalerOption,
+                    MotionBlur, DepthOfField, Bloom, SkipIntro, SkipVideos, Cinematics4K, Mechanism, Recompilation, LazyAot, DiscordRpc, DiscordImage, DiscordTime, DiscordDifficulty, UpscalerOption,
                     DlssQualityOption, DlssPresetOption, FsrQualityOption, FsrVersionOption, OptionCount, Empty = OptionCount };
 enum Upscaler : u32 { kNoUpscaler, kDlss, kFsr };
 constexpr Extras::Toggle graphics_toggles[]{Extras::Toggle::MotionBlur, Extras::Toggle::DepthOfField, Extras::Toggle::Bloom};
@@ -134,6 +143,8 @@ Setting settings[OptionCount]{
     {"Motion Blur", on_off, 1, 217}, {"Depth of Field", on_off, 1, 255}, {"Bloom", on_off, 1, 105},
     {"Skip Opening Logos", on_off, 0, 350}, {"Skip Videos with X", on_off, 0, 330}, {"4K Cinematics", on_off, 0, 260},
     {"Shader Mechanism", mechanisms, 0, 338}, {"Shader Recompilation", compilation, 0, 400}, {"Lazy AOT", on_off, 0, 175},
+    {"Discord RPC", on_off, 1, 214}, {"Area Image", on_off, 0, 207}, {"Total Play Time", on_off, 1, 284},
+    {"Difficulty", on_off, 0, 185},
     {"Upscaler", upscalers, 0, 156},
     {"Quality Mode", dlss_quality, 1, 236}, {"Preset", dlss_presets, 0, 109}, {"Quality Mode", fsr_quality, 1, 236}, {"Version", auto_only, 0, 130}
 };
@@ -141,11 +152,13 @@ constexpr Option pages[][kRows - 1]{
     {DisplayModeOption, Hdr, PaperWhite, Fps, Vrr, Vsync, Reflex, Empty, Empty},  // the display, then its timing
     {Aspect, Resolution, UpscalerOption, Msaa, AntiAliasingOption, Filtering, Scaler, Empty, Empty},
     {MotionBlur, DepthOfField, Bloom, Empty, Empty, Empty, Empty, Empty, Empty},  // applied live
+    {DiscordRpc, DiscordImage, DiscordTime, DiscordDifficulty, Empty, Empty, Empty, Empty, Empty},
     {SkipIntro, SkipVideos, Mechanism, Recompilation, LazyAot, Empty, Empty, Empty, Empty}
 };
-constexpr std::string_view page_names[]{"Display", "Rendering", "Effects", "Other"};
-constexpr float page_widths[]{198.f, 252.f, 196.f, 181.f};
+constexpr std::string_view page_names[]{"Display", "Rendering", "Effects", "Discord", "Other"};
+constexpr float page_widths[]{198.f, 252.f, 196.f, 156.f, 181.f};
 constexpr u32 kPageCount = std::size(pages);
+static_assert(kPageCount == std::size(page_names) && kPageCount == std::size(page_widths));
 u32 row_at[kRows], page{};
 std::array<u32, OptionCount> initial_indices{};
 std::array<u32, std::size(AspectRatioNames)> resolution_choices{};
@@ -191,6 +204,7 @@ void LoadFsrVersions() {
 }
 
 bool Selectable(u32 row) {
+    if (ModsUi::Active()) return ModsUi::Selectable(row);
     if (row == kRows - 1) return true;
     const Option option = RowOption(row);
     return option != Empty && (option != LazyAot || settings[Mechanism].index == u32(ShaderMechanism::Aot)) &&
@@ -233,6 +247,10 @@ void WriteText(u8* at, size_t capacity, std::string_view text) {
 }
 
 void WriteRow(u32 row) {
+    if (ModsUi::Active()) {
+        WriteText(&patched[row_at[row]], kRowSize, ModsUi::Label(row));
+        return;
+    }
     std::string text;
     if (row == kRows - 1) {
         constexpr float page_center = 210.f, arrow_with_space = 45.f;
@@ -261,7 +279,40 @@ void WriteRow(u32 row) {
     }
     WriteText(&patched[row_at[row]], kRowSize, text);
 }
-void WriteRows() { for (u32 row = 0; row < kRows; ++row) WriteRow(row); }
+void PutBe32(u8* p, u32 v);
+void WriteListHelp() {
+    WriteText(patched.data() + list_help_at, kLabelSize, std::format("{}{}", list_help, ModsUi::ConfigureHint()));
+}
+
+void SyncModFocus(u32 row) {
+    if (ModsUi::Focus(row)) {
+        WriteRow(kRows - 2); // The HUD diagnostic follows the selected mod.
+        WriteListHelp();
+    }
+}
+
+// Handlers can arrive after the row has changed. Use the native state for
+// both navigation and confirmation, including a deferred transition on a tick.
+u32 ActiveModRow(const u8* script) {
+    const u8 depth = script[0xb0];
+    if (depth >= 16 || restart_return_row) return kRows;
+    const u32 offset = reinterpret_cast<const u32*>(script + 0x70)[depth] - kFirstRow;
+    if (offset >= kRows * kRowStateSize || offset % kRowStateSize) return kRows;
+    return offset / kRowStateSize;
+}
+
+void WriteRows() {
+    for (u32 row = 0; row < kRows; ++row) WriteRow(row);
+    WriteListHelp();
+    // Native Enable mode 0 is the locked grey state used by Treasures.
+    PutBe32(patched.data() + page_enable_at, ModsUi::Active() && !ModsUi::Selectable(kRows-1) ? 0 : 8);
+}
+bool SettingsChanged() {
+    for (u32 i = 0; i < OptionCount; ++i)
+        if (settings[i].index != initial_indices[i]) return true;
+    return false;
+}
+
 Config SelectedConfig() {
     Config config = initial_config;
     config.resolution = first_resolution + settings[Resolution].index;
@@ -331,6 +382,10 @@ void Configure(const Config& config) {
     settings[Recompilation].index = u32(config.shader_recompilation);
     settings[Mechanism].index = u32(config.shader_mechanism);
     settings[LazyAot].index = config.lazy_aot;
+    settings[DiscordRpc].index = config.discord_rpc_enabled;
+    settings[DiscordImage].index = config.discord_area_image;
+    settings[DiscordTime].index = config.discord_play_time;
+    settings[DiscordDifficulty].index = config.discord_difficulty;
     for (u32 i = 0; i < OptionCount; ++i) initial_indices[i] = settings[i].index;
 }
 
@@ -443,14 +498,14 @@ std::vector<u8> Build(const u8* blob) {
         std::strcmp(reinterpret_cast<const char*>(blob + code_base + kMainGroup), "UIMainMenuAG") ||
         std::strcmp(reinterpret_cast<const char*>(blob + code_base + kVideosGroup), "UIVideosSubmenuAG") ||
         std::strcmp(reinterpret_cast<const char*>(blob + code_base + kHelpSelect), "[msg_B[4000]]") ||
-        std::strcmp(reinterpret_cast<const char*>(blob + code_base + kHelpText), "[msg_B[4000]] [msg_D[4000]]") ||
+        std::strcmp(reinterpret_cast<const char*>(blob + code_base + kHelpText), list_help) ||
         Be32(blob + 4 + kLoadState + 0x2c) != (0x03000000 | kLoadHandler) ||
         Be32(blob + 4 + kLoadState + 0x34) != (0x03000000 | kLoadClosedHandler) ||
         Be32(blob + 4 + kLoadState + 0x3c) != (0x03000000 | kGameStartHandler) || blob[code_base + kLoadClosedEnd] != 0x49 ||
         !std::equal(blob + code_base + kLoadClosedJump, blob + code_base + kLoadClosedJump + 3,
                     std::array<u8, 3>{0x17, 0, kLoadClosedEnd - kLoadClosedJump - 3}.begin()))
         return {};
-    // State offsets are relative to blob + 4. The last settings row has an extra handler.
+    // State offsets are relative to blob + 4. Every list row has a confirm handler.
     constexpr u32 records_end = kTrophiesRow + 4 + kMainItemSize;
     std::vector<u8> out(blob, blob + kMainShellSize);
     out.resize(records_end);
@@ -460,6 +515,8 @@ std::vector<u8> Build(const u8* blob) {
         return at;
     };
     const u32 empty = string(""), pause_cam = string("HUDPauseCam");
+    list_help_at = u32(out.size());
+    out.resize(out.size() + kLabelSize);
     trophies_label_at = u32(out.size());
     out.resize(out.size() + kLabelSize);
     WriteText(out.data() + trophies_label_at, kLabelSize, UI::Tr("Trophies"));
@@ -553,8 +610,9 @@ std::vector<u8> Build(const u8* blob) {
         record(state, parent, entries);
     }
     struct Item { u32 row, state, up, down, select; };
-    for (const Item& item : {Item{RehookedRow, kRehookedState, kTreasuresState, kQuitState, kSettingsState},
-                             Item{QuitRow, kQuitState, kRehookedState, kFirstItemTarget, kQuitTarget},
+    for (const Item& item : {Item{RehookedRow, kRehookedState, kTreasuresState, kModsState, kSettingsState},
+                             Item{ModsRow, kModsState, kRehookedState, kQuitState, kOpenModsTarget},
+                             Item{QuitRow, kQuitState, kModsState, kFirstItemTarget, kQuitTarget},
                              Item{ContinueRow, kContinueState, kQuitState, kNewGameState, kContinueTarget}}) {
         u32 on_enter, on_leave;
         focus(main_select(item.row), on_enter, on_leave);
@@ -583,11 +641,14 @@ std::vector<u8> Build(const u8* blob) {
         handler(entries, kGameStartHandler, {0x149});
         record(kContinueLoadState, kContinueState, entries);
     }
-    // Submenu (child of turnOn, so MainMenu's exit hides the main group): fills the rows, enables them all, focuses row 0; Circle goes back.
+    // The submenu starts on row 0. WriteRows locks the paging row for a single page of mods.
     Code enter_menu, leave_menu;
-    enter_menu.Str(kHelpText).Raw({0x09, 0xe0, 0x20}).Pop();
+    enter_menu.Str(list_help_at - code_base).Raw({0x09, 0xe0, 0x20}).Pop();
     for (u32 i = 0; i < kRows; ++i) slot(enter_menu, row_text[i], i);
-    for (u32 i = 0; i < kRows; ++i) clip(enter_menu, 8, enable[i], 1);
+    for (u32 i = 0; i < kRows; ++i) {
+        if (i == kRows-1) page_enable_at = u32(out.size() + enter_menu.bytes.size()) + 4;
+        clip(enter_menu, 8, enable[i], 1);
+    }
     enter_menu.Str(kVideosGroup).Int(1).Native(0x58).Pop().Goto(kFirstRow).End();
     leave_menu.Str(kVideosGroup).Int(1).Native(0x59).Pop().Str(kHelpSelect).Raw({0x09, 0xe0, 0x20}).Pop().End();
     {
@@ -604,8 +665,8 @@ std::vector<u8> Build(const u8* blob) {
         handler(entries, go(0x1bb, kMoveTarget | i << 4 | 1), down);
         handler(entries, go(0x1bb, kSettingTarget | i << 4), left);
         handler(entries, go(0x1bb, kSettingTarget | i << 4 | 1), right);
-        if (i == kRows - 1) handler(entries, go(0x1ab, kPageNextTarget), {0xe9});
-        record(kFirstRow + 0x44 * i, kSettingsState, entries);
+        handler(entries, go(0x1ab, kPageNextTarget + i), {0xe9});
+        record(kFirstRow + kRowStateSize * i, kSettingsState, entries);
     }
     // Keep the native handlers and replace just the two edges of the original navigation cycle.
     for (const auto& [at, old, target] : {std::tuple{0xdee + 6, kTreasuresState, kBeforeNewGameTarget}, std::tuple{0xf81 + 6, kNewGameState, kRehookedState}}) {
@@ -633,7 +694,9 @@ std::vector<u8> Build(const u8* blob) {
     }
 
     // Treasures uses the same ten-row group so its original four rows can move down together.
-    constexpr u32 treasures_menu = 0x468, videos = 0x484, challenges_check = 0x690;
+    constexpr u32 treasures_menu = 0x468, challenges_check = 0x690;
+    // The next row after Videos is the original costume availability check.
+    if (Be32(blob + code_base + 0x1c5c) != 0x4b8 || blob[code_base + 0x1c5b] != 0x47) return {};
     constexpr u32 treasures_group = 0x8bb0, treasures_enter = 0x1a2f, treasures_show = 0x1bbc;
     constexpr u32 treasures_confirm = kTreasuresState + 4 + 0x2c, treasures_entry = treasures_menu + 4 + 0xc;
     if (Be32(blob + treasures_confirm) != 0x03000f8c || Be32(blob + treasures_entry) != (0x01000000 | treasures_enter) ||
@@ -668,7 +731,10 @@ std::vector<u8> Build(const u8* blob) {
     Code available;
     constexpr const char* labels[]{"[msg_A[8016]]", "[msg_A[8017]]", "[msg_A[8019]]", "[msg_A[8018]]"};
     for (u32 i = 0; i < std::size(labels); ++i) slot(available, string(labels[i]), i + 1);
-    clip(available, 8, enable[1], 1);
+    // Match the native Enable clip for locked/unlocked Treasures rows (0x1b49/0x1b28).
+    // Skip the group string and the integer opcode to reach the mode operand.
+    videos_enable_at = u32(out.size() + available.bytes.size()) + 4;
+    clip(available, 1, enable[1], 1);
     available.Call(here() + u32(available.bytes.size()), treasures_enter).End();
     const u32 show_available = block(available);
     Code enter;
@@ -687,7 +753,7 @@ std::vector<u8> Build(const u8* blob) {
     };
     std::vector<u32> entries{0x01000000 | trophy_enter, 0x02000000 | trophy_leave};
     handler(entries, move_from_trophies(challenges_check), up);
-    handler(entries, move_from_trophies(videos), down);
+    handler(entries, move_from_trophies(kAfterTrophiesTarget), down);
     handler(entries, go(0x1ab, kOpenTrophiesTarget), {0xe9});
     record(kTrophiesRow, treasures_menu, entries);
     out.resize((out.size() + 3) & ~3u);
@@ -951,6 +1017,8 @@ void PS4_SYSV_ABI Init(u8* script) {
         if (patched.empty()) {
             patched = Build(original);
             if (!patched.empty()) {
+                Cleanup::DetectPlaceholders(PortDirectory().parent_path());
+                Cleanup::menu_ready = true;
                 WriteRows();
             }
             if (DebugEnabled()) Log(patched.empty() ? "Title menu: script not recognized" : "Title menu: Rehooked and Quit entries added");
@@ -977,6 +1045,17 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
     const auto* blob = *reinterpret_cast<const u8* const*>(script + 0x50);
     const bool title_script = blob && blob == patched.data();
     const bool options_script = blob && blob == patched_options.data();
+    if (options_script || (!title_script && state < 0x1978 && IsResident(blob)))
+        for (const auto& mod : Mods::Events()) if (mod.hud) mod.hud(*reinterpret_cast<const u32*>(script + 0x58), state);
+    if (title_script) {
+        // Keep the original unlock checks for Costumes, Arena and Challenges. Never enter the
+        // video gallery with substituted streams, including via wraparound or a back transition.
+        constexpr u32 videos = 0x484, costumes_check = 0x4b8, gallery = 0x73c;
+        const bool disabled = Cleanup::videos_disabled.load();
+        PutBe32(patched.data() + videos_enable_at, disabled ? 0 : 1);
+        if (state == kAfterTrophiesTarget) state = disabled ? costumes_check : videos;
+        if (disabled && (state == videos || state == gallery)) state = kTrophiesRow;
+    }
     if (title_script && state == kOpenTrophiesTarget) {
         TrophiesUi::Open();
         return;
@@ -1002,9 +1081,14 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
         patched_options[kDialogTextAt + 1] = u8(literal >> 8);
         patched_options[kDialogTextAt + 2] = u8(literal);
     };
-    if (state == kBackTarget) {
-        bool changed = false;
-        for (u32 i = 0; i < OptionCount; ++i) changed |= settings[i].index != initial_indices[i];
+    if (title_script && (state == kBackTarget || state == kMainState) && ModsUi::Back()) {
+        WriteRows();
+        original_goto(script, kFirstRow + kRowStateSize * ModsUi::ReturnRow());
+        return;
+    }
+    const bool leaving_mods = title_script && ModsUi::Active();
+    if (state == kBackTarget || (leaving_mods && state == kMainState)) {
+        const bool changed = leaving_mods ? ModsUi::RestartPending() : SettingsChanged();
         if (changed && !patched_options.empty()) {
             const auto depth = *reinterpret_cast<const u8*>(script + 0xb0);
             const auto* stack = reinterpret_cast<const u32*>(script + 0x70);
@@ -1013,7 +1097,9 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
             original_goto(script, kRestartConfirmState);
             return;
         }
-        if (changed) {
+        if (leaving_mods) {
+            ModsUi::Close();
+        } else if (changed) {
             Config active = initial_config;
             Extras::WriteToConfig(active);
             Configure(active);
@@ -1023,6 +1109,12 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
         WriteRows();
         RefreshContinue(script, false);
         original_goto(script, kMainState);
+        return;
+    }
+    if (title_script && state == kOpenModsTarget) {
+        ModsUi::Open();
+        WriteRows();
+        original_goto(script, kSettingsState);
         return;
     }
     if (options_script && state >= kOpenTabTarget && state < kOpenTabTarget + 2 * std::size(kOptionsShortcuts)) {
@@ -1055,6 +1147,7 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
         set_dialog_message(kDialogMessage);
         const u32 row = restart_return_row;
         restart_return_row = 0;
+        if (ModsUi::Active()) ModsUi::Focus(ModsUi::ReturnRow());
         original_goto(script, row);
         return;
     }
@@ -1089,10 +1182,26 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
         return;
     }
     if (state >> 16 == kMoveTarget >> 16) {
-        u32 row = state >> 4 & 15;
+        const bool mods = title_script && ModsUi::Active();
+        u32 row = mods ? ActiveModRow(script) : (state >> 4 & 15);
+        if (row >= kRows) return;
         do row = (row + (state & 1 ? 1 : kRows - 1)) % kRows; while (!Selectable(row));
-        original_goto(script, kFirstRow + 0x44 * row);
+        original_goto(script, kFirstRow + kRowStateSize * row);
+        if (mods) SyncModFocus(ActiveModRow(script));
         return;
+    }
+    const bool confirm = state >= kPageNextTarget && state < kPageNextTarget + kRows;
+    if (title_script && ModsUi::Active() && (confirm || state >> 16 == kSettingTarget >> 16)) {
+        const u32 row = ActiveModRow(script);
+        if (row >= kRows || !ModsUi::Selectable(row)) return;
+        ModsUi::Focus(row);
+        ModsUi::Change(row, confirm || (state & 1), confirm);
+        WriteRows();
+        return;
+    }
+    if (confirm) {
+        if (state != kPageNextTarget + kRows - 1) return;
+        state = kPageNextTarget;
     }
     if (state == kPageNextTarget || state >> 16 == kSettingTarget >> 16) {
         const u32 row = state == kPageNextTarget ? kRows - 1 : state >> 4 & 15;
@@ -1105,6 +1214,15 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
             const Option option = RowOption(row);
             Setting& setting = settings[option];
             setting.index = (setting.index + (forward ? 1 : u32(setting.values.size()) - 1)) % u32(setting.values.size());
+            if (option == DiscordRpc) {
+                if (Discord::SetEnabled(setting.index != 0))
+                    EmulatorSettings.SetDiscordRPCEnabled(setting.index != 0);
+                else
+                    setting.index = initial_indices[option];
+            }
+            if (option >= DiscordImage && option <= DiscordDifficulty)
+                Discord::SetDisplay(settings[DiscordImage].index != 0, settings[DiscordTime].index != 0,
+                                    settings[DiscordDifficulty].index != 0);
             if (option == Aspect) SetResolutionChoices();
             if (option == Resolution) resolution_choices[settings[Aspect].index] = setting.index;
             // Resolution follows Aspect; Lazy AOT, VRR and Paper White grey out; the upscaler swaps its two rows.
@@ -1115,7 +1233,10 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
             if (toggle) Extras::SetEnabled(graphics_toggles[option - MotionBlur], setting.index != 0);
             if (option == DlssPresetOption) Extras::SetPreset(DlssPreset(setting.index));
             if (option == FsrVersionOption) Extras::SetFsrVersion(setting.index ? Gpu::Renderer::FsrVersions()[setting.index - 1].name : "auto");
-            if (toggle || option == DlssPresetOption || option == FsrVersionOption) initial_indices[option] = setting.index, Extras::Save();
+            if (toggle || (option >= DiscordRpc && option <= DiscordDifficulty) || option == DlssPresetOption || option == FsrVersionOption) {
+                initial_indices[option] = setting.index;
+                Extras::Save();
+            }
             if (DebugEnabled()) Log(std::format("Title menu: {} = {}", setting.label, setting.values[setting.index]));
         }
         return;
@@ -1132,6 +1253,17 @@ bool IsDumpingOrbs(const u8* script) {
 // R_UI.WAD's PandoraMenu transfers orbs in DumpOrbs on event 0x64, broadcast once per frame.
 void PS4_SYSV_ABI DispatchPowerUpEvent(const u8* script, const u16* event) {
     const auto dispatch = Guest<void(PS4_SYSV_ABI*)(const u8*, const u16*)>(0x154150);
+    if (*event == 0x64 && ModsUi::Active() && !TitleMenu::restart_return_row && !TitleMenu::patched.empty() &&
+        *reinterpret_cast<const u8* const*>(script + 0x50) == TitleMenu::patched.data()) {
+        const auto row = TitleMenu::ActiveModRow(script);
+        if (ModsUi::Selectable(row)) {
+            TitleMenu::SyncModFocus(row);
+            if (ModsUi::BeginConfiguration()) {
+                TitleMenu::WriteRows();
+                TitleMenu::original_goto(const_cast<u8*>(script), TitleMenu::kFirstRow + TitleMenu::kRowStateSize * ModsUi::FirstSetting);
+            }
+        }
+    }
     if (*event != 0x64 || *reinterpret_cast<const u32*>(script + 0x58) != 0x138)
         return dispatch(script, event);
 

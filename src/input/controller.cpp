@@ -252,6 +252,8 @@ void GameController::PushStateLocked(u64 timestamp) {
     m_state.OnGyro(gyro_buf);
     m_state.OnAccel(accel_buf);
     UpdateOrientationLocked(timestamp);
+    // Equal timestamps are possible. Keep the sequence monotonic across reconnects.
+    m_state.report_id = ++m_report_id;
     m_state.time = timestamp;
     m_state.touch_time_since_held_down =
         m_touch_down_timestamp == 0 ? 0 : timestamp - m_touch_down_timestamp;

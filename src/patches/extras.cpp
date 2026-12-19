@@ -14,6 +14,8 @@
 #include <vector>
 
 #include "main/host.h"
+#include "main/discord_rpc.h"
+#include "orbis/core/emulator_settings.h"
 #include "orbis/core/memory.h"
 #include "orbis/internals/error_codes.h"
 #include "patches/memory_patcher.h"
@@ -401,6 +403,8 @@ constexpr ToggleBinding kBindings[]{
 } // namespace
 
 void LoadFromConfig(const Config& config) {
+    EmulatorSettings.SetDiscordRPCEnabled(config.discord_rpc_enabled);
+    Discord::SetDisplay(config.discord_area_image, config.discord_play_time, config.discord_difficulty);
     SetVibration(config.vibration);
     SetPreset(config.dlss_preset);
     SetFsrVersion(config.fsr_version);
@@ -413,6 +417,10 @@ void LoadFromConfig(const Config& config) {
 }
 
 void WriteToConfig(Config& config) {
+    config.discord_rpc_enabled = EmulatorSettings.IsDiscordRPCEnabled();
+    config.discord_area_image = Discord::AreaImage();
+    config.discord_play_time = Discord::PlayTime();
+    config.discord_difficulty = Discord::Difficulty();
     config.vibration = Vibration();
     config.dlss_preset = Preset();
     config.fsr_version = FsrVersion();
@@ -495,6 +503,7 @@ void InstallHooks(Core::Module& eboot) {
     g_available[size_t(Toggle::DepthOfField)].store(true, std::memory_order_relaxed);
 
     if (!eboot.memory) return;
+    const auto menu_flags = FindBloomMenuFlags(eboot);
     void* stub_mem = nullptr;
     const VAddr hint = eboot.GetBaseAddress() + eboot.aligned_base_size + 8_MB;
     if (eboot.memory->MapMemory(&stub_mem, hint, 64_KB,
@@ -696,7 +705,7 @@ void InstallHooks(Core::Module& eboot) {
     }
 
     if (const u64 rva = FindUniqueSignature(eboot, kBloomSig); rva != ~u64(0)) {
-        const auto menu_flags = FindBloomMenuFlags(eboot);
+
         u8* stub = stubs + next_slot * kStubSlotBytes;
         MemoryPatch patch;
         if (menu_flags[0] && make_jump_patch(rva, sizeof(kBloomCompare), 0xe9, stub,

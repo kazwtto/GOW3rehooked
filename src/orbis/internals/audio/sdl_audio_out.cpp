@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "main/mod_events.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -64,6 +65,7 @@ public:
           num_channels(port.format_info.num_channels), is_float(port.format_info.is_float),
           is_std(port.format_info.is_std), channel_layout(port.format_info.channel_layout) {
 
+        main_output = port.GetOutputType() == OrbisAudioOutPort::Main;
         if (!Initialize(port.GetOutputType())) {
             LOG_ERROR(Lib_AudioOut, "Failed to initialize SDL audio backend");
         }
@@ -86,6 +88,9 @@ public:
         UpdateVolumeIfChanged();
         const u64 current_time = Kernel::sceKernelGetProcessTime();
         convert(ptr, internal_buffer, buffer_frames, nullptr);
+        if (main_output && sample_rate == 48000)
+            for (const auto& mod : Gow3::Mods::Events())
+                if (mod.audio) mod.audio(static_cast<float*>(internal_buffer), buffer_frames, ps4_downmix ? 2u : num_channels);
 
         if (trace_start) {
             const auto queued = SDL_GetAudioStreamQueued(stream);
@@ -665,6 +670,7 @@ private:
     const u32 num_channels;
     const bool is_float;
     const bool is_std;
+    bool main_output{};
     // Set when the output device is stereo and we fold 5.1/7.1 ourselves.
     bool ps4_downmix{false};
     u8 output_channels{2};

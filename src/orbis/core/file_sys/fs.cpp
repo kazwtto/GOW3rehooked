@@ -7,9 +7,11 @@
 #include "orbis/common/assert.h"
 #include "orbis/common/util.h"
 #include "orbis/core/file_sys/backends/host_fs.h"
+#include "orbis/core/file_sys/backends/zar_fs.h"
 #include "orbis/core/file_sys/devices/logger.h"
 #include "orbis/core/file_sys/fs.h"
 #include "patches/prompt_models.h"
+#include "main/mods.h"
 
 namespace Core::FileSys {
 
@@ -71,7 +73,7 @@ std::optional<std::filesystem::path> BaseGameFromOverlay(const std::filesystem::
 }
 
 std::optional<std::filesystem::path> ResolveGameRoot(const std::filesystem::path& root) {
-    if (std::filesystem::is_directory(root)) {
+    if (std::filesystem::is_directory(root) || IsZArchiveFile(root)) {
         return root;
     }
     return std::nullopt;
@@ -103,6 +105,9 @@ void MntPoints::Mount(const std::filesystem::path& host_folder, const std::strin
         if (auto mods = probe_overlay(host_folder, "-mods")) {
             stack.push_back(std::move(mods));
         }
+        for (const auto& root : Gow3::Mods::Overlays()) {
+            if (auto package = CreateBackend(root, true)) stack.push_back(std::move(package));
+        }
         if (!ignore_game_patches) {
             auto patch = probe_overlay(host_folder, "-UPDATE");
             if (!patch) {
@@ -114,7 +119,10 @@ void MntPoints::Mount(const std::filesystem::path& host_folder, const std::strin
         }
     }
 
-    std::shared_ptr<IBackend> base = CreateBackend(host_folder, read_only);
+    std::shared_ptr<IBackend> base;
+    if (eligible_for_overlays) base = OpenZarBackend(host_folder);
+    if (base) read_only = true;
+    else base = CreateBackend(host_folder, read_only);
     ASSERT_MSG(base, "Mount: base path does not resolve to a backend: {}", host_folder.string());
     stack.push_back(std::move(base));
 
@@ -200,6 +208,13 @@ std::filesystem::path MntPoints::GetHostPath(std::string_view path, bool* is_rea
         return mods_path;
     }
 
+    if (path_type == HostPathType::Default && (mount->mount == "/app0" || mount->mount == "/hostapp")) {
+        for (const auto& root : Gow3::Mods::Overlays()) {
+            const auto candidate = root / rel_path;
+            if (std::filesystem::exists(candidate)) return candidate;
+        }
+    }
+
     if ((corrected_path.starts_with("/app0") || corrected_path.starts_with("/hostapp")) &&
         path_type != HostPathType::Base && !ignore_game_patches &&
         std::filesystem::exists(patch_path)) {
@@ -281,6 +296,9 @@ std::filesystem::path MntPoints::GetHostPath(std::string_view path, bool* is_rea
         path_type != HostPathType::Base) {
         if (const auto path = search(mods_path)) {
             return *path;
+        }
+        for (const auto& root : Gow3::Mods::Overlays()) {
+            if (const auto path = search(root / rel_path)) return *path;
         }
     }
 

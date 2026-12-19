@@ -67,6 +67,7 @@ public:
     int AxisTarget(Axis axis) const { return axis_smoothing_end_values[std::to_underlying(axis)]; }
 
     Libraries::Pad::OrbisPadButtonDataOffset buttonsState{};
+    u64 report_id{};
     u64 time = 0;
     AxisArray<s32> axes{axis_defaults};
     TouchpadEntry touchpad[2]{};
@@ -126,6 +127,7 @@ private:
     u8 m_next_touch_id{1};
     u64 m_touch_down_timestamp{};
     u64 m_last_orientation_update{};
+    u64 m_report_id{};
     Colour colour;
     std::optional<Colour> override_colour{};
 

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "main/mod_events.h"
 #include <chrono>
 #include <climits>
 #include <cstdint>
@@ -30,6 +31,7 @@
 #include "orbis/internals/libs.h"
 #include "orbis/core/memory.h"
 #include "ui/game_language.h"
+#include "main/discord_rpc.h"
 #include "kernel.h"
 #include "patches/hooks.h"
 #include "present/splash.h"
@@ -254,7 +256,12 @@ s32 PS4_SYSV_ABI open(const char* raw_path, s32 flags, u16 mode) {
             return -1;
         }
 
-        if (read) Gow3::UI::LanguageWadOpened(path);
+        if (read || std::string_view(path).starts_with("/savedata"))
+            Gow3::Discord::FileOpened(path);
+        if (read) {
+            Gow3::UI::LanguageWadOpened(path);
+            for (const auto& mod : Gow3::Mods::Events()) if (mod.file) mod.file(path.data(), path.size());
+        }
 
         if (truncate) {
             if (auto* host = file->handle->GetHostFile()) {

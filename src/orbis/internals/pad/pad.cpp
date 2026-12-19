@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "main/mod_events.h"
 #include "orbis/common/elf_info.h"
 #include "orbis/logging/log.h"
 #include "orbis/common/util.h"
@@ -10,6 +11,8 @@
 #include "orbis/internals/save_data/user.h"
 #include "ui/imgui_core.h"
 #include "input/controller.h"
+#include "input/mod_buttons.h"
+#include "ui/mods_ui.h"
 #include "pad.h"
 
 #include <algorithm>
@@ -382,8 +385,23 @@ static OrbisPadAnalogStick ToGameStick(s32 x, s32 y) {
     return {from_unit(unit_x * scale), from_unit(unit_y * scale)};
 }
 
-int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num) {
+// Only the player controller drives menu and combat actions. Remote pad reads
+// have a separate history and must not release the player's held buttons.
+static u32 FilterModInput(const Input::State& state, bool interrupted) {
+    static Input::ModButtons history;
+    return history.Apply(state.report_id, static_cast<u32>(state.buttonsState), interrupted,
+                         [&](u32 buttons, bool interrupt) {
+        constexpr auto options = static_cast<u32>(OrbisPadButtonDataOffset::Options);
+        if (Gow3::ModsUi::FilterStart((buttons & options) != 0, interrupt)) buttons &= ~options;
+        for (const auto& mod : Gow3::Mods::Events())
+            if (mod.buttons) buttons = mod.buttons(buttons, state.time, interrupt);
+        return buttons;
+    });
+}
+
+int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num, bool player) {
     if (num > 0 && !states[0].connected) {
+        if (player) FilterModInput(states[0], true);
         pData[0] = {};
         pData[0].orientation = {0.0f, 0.0f, 0.0f, 1.0f};
         pData[0].connected = false;
@@ -393,6 +411,8 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num) {
     const bool gamepad_input_intercepted = ImGui::Core::IsGamepadInputCaptured();
     for (int i = 0; i < num; i++) {
         pData[i] = {};
+        const auto buttons = player ? FilterModInput(states[i], gamepad_input_intercepted)
+                                    : static_cast<u32>(states[i].buttonsState);
         if (gamepad_input_intercepted) {
             pData[i].buttons = OrbisPadButtonDataOffset::Intercepted;
             pData[i].leftStick = {128, 128};
@@ -405,7 +425,7 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num) {
             continue;
         }
 
-        pData[i].buttons = states[i].buttonsState;
+        pData[i].buttons = static_cast<OrbisPadButtonDataOffset>(buttons);
         pData[i].leftStick = ToGameStick(states[i].axes[static_cast<int>(Input::Axis::LeftX)],
                                          states[i].axes[static_cast<int>(Input::Axis::LeftY)]);
         pData[i].rightStick = ToGameStick(states[i].axes[static_cast<int>(Input::Axis::RightX)],
@@ -458,7 +478,8 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
     auto& controller = *it->second;
     std::array<Input::State, ORBIS_PAD_MAX_DATA_NUM> states;
     const int ret_num = controller.ReadStates(states.data(), num);
-    return ProcessStates(pData, states.data(), ret_num);
+    auto& controllers = *Common::Singleton<GameControllers>::Instance();
+    return ProcessStates(pData, states.data(), ret_num, &controller == controllers[0]);
 }
 
 int PS4_SYSV_ABI scePadReadBlasterForTracker() {

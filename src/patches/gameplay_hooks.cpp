@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "main/mod_events.h"
 #include "patches/hooks_internal.h"
 #include <algorithm>
 #include <bit>
@@ -467,6 +468,7 @@ void GuardPlayerStalls() {
     const auto md = move ? *reinterpret_cast<const uintptr_t*>(move + 0xa8) : 0;
     const u32 hash = md ? *reinterpret_cast<const u32*>(md + 0xc) : 0;
     const auto controller = actor ? *reinterpret_cast<const uintptr_t*>(actor + 0x508) : 0;
+    for (const auto& mod : Mods::Events()) if (mod.frame) mod.frame(actor, hash);
     GuardPushKickStall(actor, move, hash, controller);
     GuardCrankStall(actor, hash, controller);
 }

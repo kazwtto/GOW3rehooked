@@ -4,6 +4,11 @@
 #include "debug/live_boom.h"
 #include "debug/live_debug.h"
 #include "main/host.h"
+#include "main/mods.h"
+#include "main/mod_events.h"
+#include "main/zar.h"
+#include "ui/mods_ui.h"
+#include <atomic>
 #include "patches/extras.h"
 #include <algorithm>
 #include <format>
@@ -61,6 +66,51 @@ void* PrepareTrampoline(u64 rva, std::span<const u8> prologue, u32 branch) {
 }
 } // namespace Hooks
 
+namespace Mods {
+namespace {
+std::vector<EventsV1> listeners;
+std::atomic<bool> published{};
+
+void InstallModules(Hooks::Detours& detours) {
+    static const HostV1 host{
+        Hooks::guest_base, DebugEnabled(),
+        [](const char* msg, size_t n) { Log({msg, n}); },
+        [](const char* id, const char* key) { return ModsUi::Setting(id, key); },
+        [](const char* path, std::uint64_t at, void* data, size_t size) {
+            auto file = Zar::Open(PortDirectory().parent_path() / path);
+            return bool(file->seekg(at).read(static_cast<char*>(data), size));
+        },
+        [](u64 rva, const u8* bytes, size_t size, u32 branch) {
+            return Hooks::PrepareTrampoline(rva, {bytes, size}, branch);
+        }, WriteResource, UploadResource
+    };
+    for (size_t i = 0; i < Items().size(); ++i) {
+        auto init = reinterpret_cast<Install>(SymbolAt(i, "Gow3InstallV1"));
+        if (!init) continue;
+        const auto path = ModuleRoot(IdAt(i)).u8string();
+        EventsV1 callbacks{};
+        Hooks::Detours requests;
+        const auto add = [](void* ctx, u64 site, const void* target) {
+            static_cast<Hooks::Detours*>(ctx)->emplace_back(site, target);
+        };
+        if (!init(&host, reinterpret_cast<const char*>(path.c_str()), &requests, add, &callbacks)) {
+            Log("Mod declined this build: " + std::string(IdAt(i)));
+            continue;
+        }
+        detours.insert(detours.end(), requests.begin(), requests.end());
+        listeners.push_back(callbacks);
+        Log("Installed native mod: " + std::string(IdAt(i)));
+    }
+    std::ranges::stable_sort(listeners, {}, &EventsV1::priority);
+    published.store(true, std::memory_order_release);
+}
+} // namespace
+std::span<const EventsV1> Events() {
+    if (!published.load(std::memory_order_acquire)) return {};
+    return listeners;
+}
+} // namespace Mods
+
 void InstallHooks(Core::Module& eboot, const Config& config) {
     using namespace Hooks;
     guest_base = eboot.GetBaseAddress();
@@ -72,6 +122,7 @@ void InstallHooks(Core::Module& eboot, const Config& config) {
     Detours detours;
     AddFrameHooks(detours, config);
     AddGameplayHooks(detours, config);
+    Mods::InstallModules(detours);
     AddDisplayHooks(detours, config);
     AddDiagnosticHooks(detours);
     AddTitleMenuHooks(detours, config);

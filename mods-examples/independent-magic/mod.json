@@ -1,0 +1,18 @@
+{
+    "schema": 1,
+    "id": "independent-magic",
+    "version": "0.2.0",
+    "module": "v1",
+    "name": "Classic Magic System",
+    "name_pt": "Sistema de Magia Clássico",
+    "original": "EXEC/WAD/PS4_LE/R_UI.WAD",
+    "textures": "independent-magic",
+    "previous": "0b5b692079380b6d",
+    "previous2": "737ddee7355570a1",
+    "option1": "require_two_weapons",
+    "option1_en": "Show HUD only with 2+ weapons",
+    "option1_pt": "Mostrar HUD só com 2 ou mais armas",
+    "option2": "require_l1",
+    "option2_en": "Require L1 to cast selected spell",
+    "option2_pt": "Exigir L1 para usar a magia escolhida"
+}

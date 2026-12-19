@@ -14,7 +14,8 @@ package="$work/package"
 mkdir -p "$package/licenses" "$package/_rehooked_/shader_cache" "$package/_rehooked_/dlls"
 cp "$root"/licenses/* "$package/licenses/"
 cp "$root/assets/shader_cache/recipes-hash2-aes.bin" "$package/_rehooked_/shader_cache/"
-cp -R "$root/assets/textures" "$package/_rehooked_/"
+mkdir -p "$package/_rehooked_/textures"
+cp "$root"/assets/textures/*.png "$package/_rehooked_/textures/"
 
 # NVIDIA DLSS Super Resolution, pinned to the SDK release tag and checked by hash.
 dlss=https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16
@@ -58,7 +59,7 @@ done
     printf '%s\n\n' "GOW3rehooked is licensed under GPL-2.0-or-later and builds on shadPS4. Source code: $source_url"
     for notice in \
         src/externals/{ffmpeg/LICENSE.md,sdl3/LICENSE.txt,sdl3/src/hidapi/LICENSE-orig.txt,imgui/LICENSE.txt,stb/LICENSE,zydis/LICENSE} \
-        src/externals/{zydis/dependencies/zycore/LICENSE,xbyak/COPYRIGHT,xxhash/LICENSE,zstd/LICENSE,fmt/LICENSE} \
+        src/externals/{zydis/dependencies/zycore/LICENSE,xbyak/COPYRIGHT,xxhash/LICENSE,zstd/LICENSE,zarchive/LICENSE,fmt/LICENSE} \
         src/externals/{magic_enum/LICENSE,LibAtrac9/LICENSE,fidelityfx/LICENSE.txt,fidelityfx-fsr3/LICENSE.txt} src/ui/fonts/OFL.txt licenses/OFL-Noto-CJK.txt src/present/fsr/LICENSE.txt; do
         printf '\n=== %s ===\n\n' "$notice"
         cat "$notice"
@@ -91,5 +92,5 @@ done
 ) > "$package/licenses/THIRD-PARTY-NOTICES.txt"
 
 cd "$package"
-zip -q -r "$work/release.zip" gow3.AppImage gow3_debug.AppImage licenses _rehooked_
+zip -q -r "$work/release.zip" gow3.AppImage gow3_debug.AppImage licenses _rehooked_ mods
 mv -fT -- "$work/release.zip" "$output"
