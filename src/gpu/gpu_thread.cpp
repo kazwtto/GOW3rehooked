@@ -473,9 +473,11 @@ void Run(const std::stop_token& token) {
             std::unique_lock lock(queue_mutex);
             const auto ready = [] { return !submits.empty() || retire_pending.load(std::memory_order_acquire); };
             auto* const cur_r = live.load(std::memory_order_acquire);
-            // Event-driven via the Vulkan timeline waiter when supported; 1 ms poll fallback otherwise.
-            while (in_flight && cur_r && !cur_r->HasTimelineWaiter() &&
-                   !queue_cv.wait_for(lock, token, std::chrono::milliseconds(1), ready) && !token.stop_requested()) {
+            // The timeline notification can precede the fence signal. If no more submits arrive,
+            // recheck outstanding work instead of waiting indefinitely for another notification.
+            const auto poll = std::chrono::milliseconds(cur_r && cur_r->HasTimelineWaiter() ? 16 : 1);
+            while (in_flight && cur_r &&
+                   !queue_cv.wait_for(lock, token, poll, ready) && !token.stop_requested()) {
                 lock.unlock();
                 in_flight = !cur_r->Retired();
                 lock.lock();
